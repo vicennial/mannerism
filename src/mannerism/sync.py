@@ -246,10 +246,11 @@ def _read_location(con, adapter, name, loc, cfg, rep, new_ids, touched, gone, un
     touched += res.new_ids + res.updated_ids
     gone["edited"] += res.edited_ids  # text changed after it was stored: capture pairs the new text again
     gone["kept_drafts"] += res.kept_draft_ids
-    if res.deleted_ids:  # explicit deletes: the full drop (agent cards, eval pages, leak index)
+    if res.deleted_ids:  # explicit deletes: drop agent cards only for registers that actually lost units
         rep["deleted_units"] += len(res.deleted_ids)
         gone["n"] += len(res.deleted_ids)
         gone["sources"].add(name)
+        gone["deleted_registers"] |= res.deleted_registers
     if res.purged_ids:  # edited text / pruned chunks: unit-level data is purged, agent cards only go stale
         gone["stale"].add(name)
     gone["registers"] |= res.deleted_registers  # the registers units left: their bank is rebuilt
@@ -278,11 +279,14 @@ def _sanitize_plugin_unit(u) -> None:
         u.meta = {k: v for k, v in u.meta.items() if k != "public"}
 
 
-def _invalidate_after_delete(con, sources: set[str]) -> list[str]:
+def _invalidate_after_delete(con, sources: set[str], registers: set[str] | None = None) -> list[str]:
     """Deleted units can be quoted in agent cards, test pages and the leak index: drop what was built on them
-    (the same reach as `forget --source`). Returns the registers whose agent card was dropped."""
+    (the same reach as `forget --source`). When `registers` is given, only registers that actually lost units
+    have their agent cards dropped; unaffected registers keep theirs. Returns the registers dropped."""
     stale = []
     for r in core.REGISTERS:
+        if registers is not None and r not in registers:
+            continue
         if sources & set(store.get_meta_json(con, f"card_sources:{r}", []) or []):
             cards.drop_agent_card(r)
             store.set_meta(con, f"card_needed:{r}", "1")
@@ -368,7 +372,8 @@ def _sync_locked(quick: bool, sources: list[str] | None, budget_s: float | None,
     report: dict[str, dict] = {}
     new_ids: list[str] = []
     touched: list[str] = []
-    gone: dict = {"n": 0, "registers": set(), "sources": set(), "stale": set(), "edited": [], "kept_drafts": []}
+    gone: dict = {"n": 0, "registers": set(), "deleted_registers": set(), "sources": set(), "stale": set(),
+                  "edited": [], "kept_drafts": []}
     background: list[str] = []  # scheduled sources a quick sync found due: a full sync is started for them
     out_of_budget = False
     try:
@@ -376,6 +381,7 @@ def _sync_locked(quick: bool, sources: list[str] | None, budget_s: float | None,
         if retro:
             gone["n"] += len(retro["ids"])
             gone["registers"] |= retro["registers"]
+            gone["deleted_registers"] |= retro["registers"]
             gone["sources"] |= retro["sources"]
         screen = intake.Intake(con, cfg)
         pend = load_pending(con)
@@ -460,7 +466,8 @@ def _sync_locked(quick: bool, sources: list[str] | None, budget_s: float | None,
         defer = only is not None and not refresh_now  # a file sync stores and screens; the next normal sync processes
         try:
             if defer:
-                stale_cards = _invalidate_after_delete(con, gone["sources"]) if gone["sources"] else []  # privacy: now
+                stale_cards = (_invalidate_after_delete(con, gone["sources"], gone["deleted_registers"])
+                               if gone["sources"] else [])  # privacy: now
                 _mark_cards_stale(con, gone["stale"])
                 regs = (_effective_registers(con, touched) | (gone["registers"] & set(core.REGISTERS))
                         | set(stale_cards))
@@ -479,7 +486,8 @@ def _sync_locked(quick: bool, sources: list[str] | None, budget_s: float | None,
                     gone["stale"] |= set(pend["stale"])
                     touched = [*pend["new"], *touched]
                 if touched or gone["n"] or gone["registers"] or gone["sources"] or gone["stale"]:
-                    stale_cards = _invalidate_after_delete(con, gone["sources"]) if gone["sources"] else []
+                    stale_cards = (_invalidate_after_delete(con, gone["sources"], gone["deleted_registers"])
+                                   if gone["sources"] else [])
                     _mark_cards_stale(con, gone["stale"])
                     stylometrics.compute_missing(con)
                     cap = capture.capture_new_units(con, [*new_ids, *gone["edited"]], gone["edited"])
