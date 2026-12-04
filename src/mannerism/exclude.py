@@ -574,7 +574,7 @@ def finish_delete(con: sqlite3.Connection, cfg, deleted: dict) -> dict:
 
     if not deleted.get("ids"):
         return {"stale_cards": [], "registers": []}
-    stale = sync._invalidate_after_delete(con, set(deleted["sources"]))
+    stale = sync._invalidate_after_delete(con, set(deleted["sources"]), set(deleted["registers"]))
     regs = sorted((set(deleted["registers"]) & set(REGISTERS)) | set(stale))
     refresh.refresh(con, regs or None, cfg.me)
     refresh.maybe_build_leak(con, force=True)

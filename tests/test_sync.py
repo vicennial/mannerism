@@ -161,3 +161,32 @@ def test_setup_does_not_auto_enable_opt_in_sources(fakes, monkeypatch):
     res = api.setup()
     assert next(s for s in res["sources"] if s["name"] == "gh")["enabled"] is False
     assert api.setup(sources=["gh"])["sources"][-1]["enabled"] is True
+
+
+def test_invalidate_after_delete_only_drops_affected_registers(home):
+    from mannerism import cards
+
+    con = store.connect()
+    try:
+        card_text = " ".join(["plain"] * 30)
+        for reg in ("close", "work", "formal"):
+            cards.save_agent_card(reg, card_text)
+            store.set_meta_json(con, f"card_sources:{reg}", ["whatsapp_db"])
+            store.set_meta(con, f"card_needed:{reg}", None)
+
+        dropped = sync._invalidate_after_delete(con, {"whatsapp_db"}, registers={"close"})
+        assert dropped == ["close"]
+        assert cards.card_source("close") != "agent"
+        assert store.get_meta(con, "card_needed:close") == "1"
+        assert cards.card_source("work") == "agent"
+        assert cards.card_source("formal") == "agent"
+        assert store.get_meta(con, "card_needed:work") is None
+        assert store.get_meta(con, "card_needed:formal") is None
+
+        # Deleting only unlabelled units (empty registers set) keeps every agent card intact
+        dropped_none = sync._invalidate_after_delete(con, {"whatsapp_db"}, registers=set())
+        assert dropped_none == []
+        assert cards.card_source("work") == "agent"
+        assert cards.card_source("formal") == "agent"
+    finally:
+        con.close()
