@@ -7,8 +7,11 @@ sends anything; no network is used.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sqlite3
+from collections import defaultdict
+from pathlib import Path
 
 from . import (
     __version__,
@@ -151,6 +154,69 @@ def setup(sources: list[str] | None = None, budget_s: float = 90) -> dict:
         con.close()
 
 
+_PATHS_RAW_LIMIT = 10
+_PATHS_GROUP_LIMIT = 20
+
+
+def _path_anchor(loc: str, home_parts: tuple[str, ...]) -> tuple:
+    if "#" in loc:
+        return ("frag", loc.split("#", 1)[0])
+    p = Path(loc)
+    if not p.is_absolute():
+        return ("raw", loc)
+    parts = p.parent.parts
+    if len(parts) <= 1:
+        return ("path", parts)
+    if len(home_parts) >= 2 and parts[:len(home_parts)] == home_parts:
+        return ("path", parts[:len(home_parts) + 1] if len(parts) > len(home_parts) else parts)
+    if parts[:3] in (("/", "private", "tmp"), ("/", "private", "var")):
+        return ("path", parts[:4] if len(parts) > 3 else parts)
+    if parts[:2] in (("/", "home"), ("/", "Users")):
+        return ("path", parts[:4] if len(parts) > 3 else parts)
+    if parts[:2] in (("/", "tmp"), ("/", "var")):
+        return ("path", parts[:3] if len(parts) > 2 else parts)
+    return ("path", parts[:min(len(parts), 3)])
+
+
+def _summarize_paths_read(rows: list[tuple[str, str]]) -> list[dict]:
+    """Keep small per-source path lists verbatim; collapse large session-file trees to directory roots."""
+    by_source: dict[str, list[str]] = defaultdict(list)
+    for src, loc in rows:
+        by_source[src].append(loc)
+    home_parts = Path.home().parts
+    out: list[dict] = []
+    for src in sorted(by_source):
+        locs = by_source[src]
+        if len(locs) <= _PATHS_RAW_LIMIT:
+            out.extend({"source": src, "location": loc} for loc in locs)
+            continue
+        buckets: dict[tuple, list[str]] = defaultdict(list)
+        for loc in locs:
+            buckets[_path_anchor(loc, home_parts)].append(loc)
+        entries: list[dict] = []
+        for (kind, key), group in buckets.items():
+            if len(group) == 1:
+                entries.append({"source": src, "location": group[0]})
+            elif kind == "frag":
+                entries.append({"source": src, "location": key, "files": len(group)})
+            else:
+                try:
+                    common = os.path.commonpath([str(Path(loc).parent) for loc in group])
+                except ValueError:
+                    common = str(Path(*key))
+                entries.append({"source": src, "location": common, "files": len(group)})
+        entries.sort(key=lambda e: e["location"])
+        if len(entries) > _PATHS_GROUP_LIMIT:
+            ranked = sorted(entries, key=lambda e: (-e.get("files", 1), e["location"]))
+            kept = sorted(ranked[:_PATHS_GROUP_LIMIT - 1], key=lambda e: e["location"])
+            rest = ranked[_PATHS_GROUP_LIMIT - 1:]
+            kept.append({"source": src, "location": f"({len(rest)} more locations)",
+                         "files": sum(e.get("files", 1) for e in rest)})
+            entries = kept
+        out.extend(entries)
+    return out
+
+
 # --- status -----------------------------------------------------------------------------------------------------------
 
 def status() -> dict:
@@ -173,8 +239,8 @@ def status() -> dict:
                           "last_errors": ((last.get("sources") or {}).get(name) or {}).get("errors", [])[:3],
                           "last_success": state.get("last_success"), "next_due": state.get("next_due"),
                           "last_error": state.get("last_error"), "failures": int(state.get("failures") or 0)}
-        paths = [{"source": r[0], "location": r[1]} for r in con.execute(
-            "SELECT DISTINCT source, location FROM cursors ORDER BY source, location")]
+        paths = _summarize_paths_read(con.execute(
+            "SELECT DISTINCT source, location FROM cursors ORDER BY source, location").fetchall())
         notes = []
         for row in con.execute("SELECT cursor_json FROM cursors WHERE source='whatsapp'"):
             try:

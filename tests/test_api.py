@@ -79,3 +79,57 @@ def test_public_context_only_shows_published_text(fakes):
     st = api.status()
     assert st["registers"]["public"]["units"] == 14
     assert all(isinstance(v["state"], str) for v in st["registers"].values())
+
+
+def test_status_summarizes_large_paths_read_per_source_root(home):
+    con = store.connect()
+    try:
+        rows = []
+        for i in range(25):
+            rows.append(("codex", f"/home/example/.codex/sessions/2026/12/{i:02d}/rollout-{i}.jsonl", "{}", "2026-12-06T00:00:00Z"))
+        for i in range(15):
+            rows.append(("claude_code", f"/home/example/.claude/projects/proj-{i % 4}/s-{i}.jsonl", "{}", "2026-12-06T00:00:00Z"))
+        for i in range(5):
+            rows.append(("claude_code", f"/tmp/alt-runner/sessions/run-{i}/s-{i}.jsonl", "{}", "2026-12-06T00:00:00Z"))
+        for i in range(3):
+            rows.append(("files", f"/home/example/notes/note-{i}.md", "{}", "2026-12-06T00:00:00Z"))
+        rows.append(("hermes", "/home/example/.hermes/state.db#abc123", "{}", "2026-12-06T00:00:00Z"))
+        with store.tx(con):
+            con.executemany("INSERT INTO cursors(source, location, cursor_json, updated_at) VALUES (?,?,?,?)", rows)
+    finally:
+        con.close()
+
+    paths = api.status()["paths_read"]
+    by_src = {}
+    for entry in paths:
+        by_src.setdefault(entry["source"], []).append(entry)
+
+    # Small sources stay verbatim without a "files" count.
+    assert [e["location"] for e in by_src["files"]] == [f"/home/example/notes/note-{i}.md" for i in range(3)]
+    assert all("files" not in e for e in by_src["files"])
+    assert by_src["hermes"] == [{"source": "hermes", "location": "/home/example/.hermes/state.db#abc123"}]
+
+    # Large session trees collapse to their common root per distinct tree, never collapsing to / or $HOME.
+    assert by_src["codex"] == [{"source": "codex", "location": "/home/example/.codex/sessions/2026/12", "files": 25}]
+    assert by_src["claude_code"] == [
+        {"source": "claude_code", "location": "/home/example/.claude/projects", "files": 15},
+        {"source": "claude_code", "location": "/tmp/alt-runner/sessions", "files": 5},
+    ]
+
+
+def test_summarize_paths_read_caps_many_distinct_roots_and_fragments():
+    # Many distinct top-level roots under /tmp should cap at _PATHS_GROUP_LIMIT and preserve total count.
+    rows = [("codex", f"/tmp/root-{i:02d}/sessions/a.jsonl") for i in range(25)]
+    rows += [("codex", f"/tmp/root-{i:02d}/sessions/b.jsonl") for i in range(25)]
+    # Fragment cursors above raw limit collapse under the base file path.
+    rows += [("hermes", f"/home/example/.hermes/state.db#sess-{i}") for i in range(15)]
+
+    out = api._summarize_paths_read(rows)
+    codex = [e for e in out if e["source"] == "codex"]
+    hermes = [e for e in out if e["source"] == "hermes"]
+
+    assert len(codex) == api._PATHS_GROUP_LIMIT
+    assert sum(e.get("files", 1) for e in codex) == 50
+    assert codex[-1]["location"] == "(6 more locations)"
+    assert codex[-1]["files"] == 12
+    assert hermes == [{"source": "hermes", "location": "/home/example/.hermes/state.db", "files": 15}]
