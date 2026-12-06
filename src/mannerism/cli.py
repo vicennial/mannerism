@@ -114,9 +114,11 @@ def cmd_init(ns) -> int:
     paths = res.get("paths_read") or []
     if paths:
         # Root finding (f): say exactly what was read, so nothing is a surprise.
-        out(f"Read {len(paths)} path(s):")
+        n_paths = sum(p.get("files", 1) for p in paths)
+        out(f"Read {n_paths} path(s):")
         for p in paths:
-            out(f"- {p['source']}: {p['location']}")
+            suffix = f" ({p['files']} files)" if p.get("files") else ""
+            out(f"- {p['source']}: {p['location']}{suffix}")
         out()
     if total:
         out(table(["register", "texts", "status"],
