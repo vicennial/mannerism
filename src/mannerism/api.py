@@ -91,7 +91,10 @@ def setup(sources: list[str] | None = None, budget_s: float = 90) -> dict:
     `sources` names extra sources to enable (for example an export tier source, or the opt-in `gh`). `budget_s` is
     the time after which the sync stops starting new locations (the MCP server passes a smaller one)."""
     config_mod.ensure_home()
-    cfg = config_mod.load_config()
+    try:
+        cfg = config_mod.load_config_strict()
+    except config_mod.ConfigError as e:
+        return _err(str(e))
     guess = config_mod.identity_guess()
     cfg.me.names = cfg.me.names or guess.names
     cfg.me.emails = cfg.me.emails or guess.emails
@@ -419,7 +422,13 @@ def forget(source: str | None = None, drafts: bool = False, all: bool = False) -
     if lock is None:
         return _err(LOCK_ERROR)
     try:
-        cfg = config_mod.load_config()
+        if source or all:  # these rewrite config.toml: never replace a broken file with defaults (PB-22)
+            try:
+                cfg = config_mod.load_config_strict()
+            except config_mod.ConfigError as e:
+                return _err(str(e))
+        else:
+            cfg = config_mod.load_config()
         con = store.connect()
         try:
             stale_cards: list[str] = []

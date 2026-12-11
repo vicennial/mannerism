@@ -134,12 +134,35 @@ def from_dict(data: dict) -> Config:
                   exclude=[dict(e) for e in excl if isinstance(e, dict)] if isinstance(excl, list) else [], extra={k: v for k, v in data.items() if k not in known})
 
 
-def load_config(path: Path | None = None) -> Config:
-    """The saved config, or an empty one when the file is missing or unreadable."""
+class ConfigError(Exception):
+    """An existing config file could not be read or parsed."""
+
+
+def load_config_strict(path: Path | None = None) -> Config:
+    """The saved config, or an empty one ONLY when the file does not exist.
+
+    For read-modify-write callers (setup, `sources enable` ...): an existing file that cannot be read, decoded or
+    parsed raises ConfigError instead of looking like a first run, so it is never overwritten with defaults."""
     p = path or config_path()
     try:
-        return from_dict(tomllib.loads(p.read_text(encoding="utf-8")))
-    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError):
+        raw = p.read_bytes()
+    except FileNotFoundError:
+        return Config()
+    except OSError as e:
+        raise ConfigError(f"cannot read {p}: {e}. Fix or move the file, then try again.") from e
+    try:
+        return from_dict(tomllib.loads(raw.decode("utf-8")))
+    except UnicodeDecodeError as e:
+        raise ConfigError(f"{p} is not valid UTF-8 ({e}). Fix or move the file, then try again.") from e
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(f"{p} is not valid TOML ({e}). Fix the file (it was left unchanged), then try again.") from e
+
+
+def load_config(path: Path | None = None) -> Config:
+    """The saved config, or an empty one when the file is missing or unreadable."""
+    try:
+        return load_config_strict(path)
+    except ConfigError:
         return Config()
 
 
