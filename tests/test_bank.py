@@ -1,9 +1,11 @@
 import json
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from conftest import ingest, unit
 
-from mannerism import bank, store
+from mannerism import bank, refresh, store
 
 
 def count(con, **where):
@@ -149,6 +151,41 @@ def test_public_retrieval_uses_only_public_units(home):
     ingest(con, pub + corpus(n=30))
     exs = bank.retrieve(con, "public", k=6)
     assert exs and all(e.source == "blog" for e in exs)
+
+
+@pytest.mark.parametrize("posts", [1, 2])
+def test_public_retrieval_keeps_snapshot_during_rebuild(home, posts):
+    with closing(store.connect()) as reader, closing(store.connect()) as writer:
+        assert reader.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        published = [f"Here is the latest update on our project number {i}" for i in range(posts)]
+        private = "please keep our dinner plans private"
+        ingest(writer, [unit(text, "public", source="blog", meta={"public": True}) for text in published])
+        # Build close separately so public owns rowid 1 regardless of the units scan order.
+        ingest(writer, [unit(private, "close", source="chat")], refresh_all=False)
+        refresh.refresh(writer, ["close"])
+        assert writer.execute("SELECT register FROM bank WHERE rowid=1").fetchone()[0] == "public"
+
+        def rebuild_before_candidates(sql):
+            if "FROM bank WHERE rowid IN" in sql and "text" in sql:
+                # The shortlist is exhausted. Reuse rowid 1 and drop any other shortlisted rowid.
+                store.forget_rows(writer, source="blog")
+                bank.build(writer)
+
+        reader.set_trace_callback(rebuild_before_candidates)
+        examples = bank.retrieve(reader, "public", task="project")
+        reader.set_trace_callback(None)
+        assert writer.execute("SELECT text FROM bank WHERE rowid=1").fetchone()[0] == private
+        assert {e.text for e in examples} == set(published)
+        assert bank.retrieve(reader, "public") == []
+
+
+def test_retrieval_preserves_caller_transaction(home):
+    con = store.connect()
+    with store.tx(con):
+        store.set_meta(con, "pending", "yes")
+        assert bank.retrieve(con, "public") == []
+        assert con.in_transaction
+        assert store.get_meta(con, "pending") == "yes"
 
 
 def test_holdout_and_blind_exclusion(home):

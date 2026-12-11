@@ -71,11 +71,26 @@ def _norm(text: str) -> str:
 def build(con: sqlite3.Connection, registers: list[str] | tuple[str, ...] | None = None) -> dict[str, int]:
     """Rebuild the bank rows of `registers` (default: all) from units, labels, features and edits.
 
-    One transaction, so readers never see a half-built register. Returns {register: rows}."""
+    Take the write lock before reading so a concurrent forget cannot commit between selection and
+    replacement. Returns {register: rows}."""
     regs = [r for r in (registers or REGISTERS) if r in REGISTERS]
     if not regs:
         return {}
     ph = ",".join("?" * len(regs))
+    with store.tx(con):
+        out = _build_rows(con, regs, ph)
+        con.execute(f"DELETE FROM bank WHERE register IN ({ph})", regs)
+        con.executemany(
+            "INSERT INTO bank(unit_id, register, source, thread_id, ts, text, words, weight, tier, public_ok, "
+            "features_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)", out)
+        store.bump_bank_version(con, regs)
+    counts = {r: 0 for r in regs}
+    for o in out:
+        counts[o[1]] += 1
+    return counts
+
+
+def _build_rows(con: sqlite3.Connection, regs: list[str], ph: str) -> list[tuple]:
     mostly_ai = {r[0] for r in con.execute(
         "SELECT unit_id FROM edits WHERE unit_id IS NOT NULL AND (status='accepted' OR ratio >= ?)", (MOSTLY_AI,))}
     # Units flagged even while their capture match was ambiguous (P1-4); this table survives
@@ -120,17 +135,7 @@ def build(con: sqlite3.Connection, registers: list[str] | tuple[str, ...] | None
         seen_text.add((e["register"], _norm(e["final"])))
         out.append((f"edit:{e['edit_id']}", e["register"], "edit", None, e["ts"], e["final"], feats["words"], EDITED_W,
                     "edited", 0, json.dumps(feats, ensure_ascii=False)))
-    out = [o for o in out if not (o[1] == "public" and not o[9])]  # a private-chat edit never becomes a public example
-    with store.tx(con):
-        con.execute(f"DELETE FROM bank WHERE register IN ({ph})", regs)
-        con.executemany(
-            "INSERT INTO bank(unit_id, register, source, thread_id, ts, text, words, weight, tier, public_ok, "
-            "features_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)", out)
-    counts = {r: 0 for r in regs}
-    for o in out:
-        counts[o[1]] += 1
-    store.bump_bank_version(con, regs)
-    return counts
+    return [o for o in out if not (o[1] == "public" and not o[9])]  # a private-chat edit never becomes a public example
 
 
 # --- holdout and exclusion ------------------------------------------------------------------------------------------
@@ -257,6 +262,14 @@ def retrieve(con: sqlite3.Connection, register: str, task: str = "", k: int = 6,
     the units a pending blind test already hides."""
     if register not in REGISTERS:
         raise ValueError(f"register must be one of {list(REGISTERS)}")
+    # A rebuild can reuse a shortlisted public rowid for private text between SELECTs.
+    with store.read_tx(con):
+        return _retrieve(con, register, task, k, now, seed, holdout, exclude, exclude_texts, pool_size)
+
+
+def _retrieve(con: sqlite3.Connection, register: str, task: str, k: int, now: datetime | None, seed: int | None,
+              holdout: bool, exclude: set[str] | frozenset, exclude_texts: set[str] | frozenset,
+              pool_size: int) -> list[Example]:
     now = now or datetime.now(UTC)
     where, args = ["register = ?"], [register]
     if register == "public":

@@ -293,6 +293,17 @@ def tx(con: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         con.execute("COMMIT")
 
 
+@contextmanager
+def read_tx(con: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """Keep reads on one snapshot without ending a caller's transaction or taking a writer lock."""
+    if con.in_transaction:
+        yield con
+        return
+    with con:
+        con.execute("BEGIN DEFERRED")
+        yield con
+
+
 def get_meta(con: sqlite3.Connection, key: str, default: str | None = None) -> str | None:
     row = con.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
     return row[0] if row else default

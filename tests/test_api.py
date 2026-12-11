@@ -1,9 +1,10 @@
 import os
 import stat
+from unittest.mock import Mock
 
 from conftest import ingest, unit
 
-from mannerism import api, capture, packets, store
+from mannerism import api, bank, capture, packets, store
 
 CARD = "Writes short plain messages in lowercase, rarely ends them with punctuation and keeps greetings out. " * 2
 
@@ -30,6 +31,40 @@ def test_forget_source_marks_agent_cards_stale_and_queues_a_new_one(home):
     assert st["registers"]["close"]["card_source"] == "stats" and st["registers"]["close"]["units"] == 40
     nxt = api.work_next("card")["packet"]
     assert nxt["register"] == "close" and "s2" not in str(nxt["payload"]["examples"])
+
+
+def test_feedback_rebuild_cannot_restore_forgotten_source(home, monkeypatch):
+    private = "meet me by the sycamore tonight"
+    final = "i can bring snacks tomorrow"
+    con = store.connect()
+    ingest(con, [unit(private, source="chat")])
+    assert private in api.context("close")["text"]
+    if store.has_fts(con):
+        assert con.execute("SELECT rowid FROM bank_fts WHERE bank_fts MATCH 'sycamore'").fetchone()
+    con.close()
+
+    # Complete forget on a second connection just before feedback's bank rebuild takes the write lock.
+    def forget_before_tx(db):
+        monkeypatch.setattr(bank, "store", store)  # let forget run its own rebuild normally
+        forgotten = api.forget(source="chat")
+        assert forgotten["ok"] and forgotten["deleted"]["units"] == 1
+        return store.tx(db)
+
+    bank_store = Mock(wraps=store)
+    bank_store.tx.side_effect = forget_before_tx
+    monkeypatch.setattr(bank, "store", bank_store)
+    feedback = api.feedback("Please let me know what to bring.", final, "close")
+    assert feedback["ok"] and feedback["created"]
+
+    con = store.connect()
+    assert not con.execute("SELECT 1 FROM units").fetchone()
+    assert [r[0] for r in con.execute("SELECT text FROM bank")] == [final]
+    if store.has_fts(con):
+        assert not con.execute("SELECT rowid FROM bank_fts WHERE bank_fts MATCH 'sycamore'").fetchone()
+    con.close()
+    ctx = api.context("close")
+    assert private not in ctx["text"]
+    assert [e["text"] for e in ctx["examples"]] == [final]
 
 
 def test_forget_invalidates_open_packets_and_drafts_option(home):

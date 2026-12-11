@@ -409,7 +409,10 @@ def _sources_check(ns, cfg) -> int:
 def cmd_sources(ns) -> int:
     from . import config
     action = ns.action or "list"
-    cfg = config.load_config()
+    try:
+        cfg = config.load_config_strict()
+    except config.ConfigError as e:
+        raise CliError(str(e)) from e
     if action == "list":
         return _sources_list(ns, cfg)
     if action == "check":
