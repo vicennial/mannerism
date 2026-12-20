@@ -1,6 +1,7 @@
 """Synthetic Android schemas only. No phone backups, keys or private corpus data."""
 
 import json
+import re
 import sqlite3
 from contextlib import closing
 from dataclasses import asdict
@@ -10,7 +11,7 @@ import pytest
 
 from mannerism import store
 from mannerism.adapters import whatsapp_db as wa
-from mannerism.core import CONTEXT_CHARS, CONTEXT_LINES, Location, hash_ref, unit_id_for
+from mannerism.core import CONTEXT_CHARS, CONTEXT_LINES, Location, hash_ref, mask_names, mask_pii, unit_id_for
 
 from .conftest import run
 
@@ -310,3 +311,124 @@ def test_committed_wal_updates(db, me):
         writer.execute("UPDATE message SET text_data='wal edit'")
         writer.commit()
         assert run(src, loc, None, me)[0][0].text == "wal edit"
+
+
+def _legacy_mask(text: str, names: dict[str, str]) -> str:
+    text = wa._JID.sub("[phone]", text)
+    text = wa._MENTION.sub("@[user]", text)
+    text = mask_pii(text)
+    for name in sorted(names, key=len, reverse=True):
+        if name.strip() and (len(name) < 2 or not name[0].isalnum() or not name[-1].isalnum()):
+            text = re.sub(rf"(?i)(?<!\w){re.escape(name)}(?!\w)", f"[{names[name]}]", text)
+    return mask_names(text, names)
+
+
+def test_precompiled_name_masks_exact_equivalence_and_locality(db, me):
+    subjects = [
+        "[Private Picnic]",
+        "🎉 Café Club 🎉",
+        "Café",
+        "München Ops",
+        "foo!",
+        "Ab",
+        "Ab Cd",
+        "X Ab",
+        "Q",
+    ]
+    with closing(sqlite3.connect(db)) as con:
+        for idx, subj in enumerate(subjects, start=100):
+            con.execute("INSERT INTO jid VALUES (?, ?, 'g.us')", (idx, f"1555999{idx:04d}-123456@g.us"))
+            con.execute("INSERT INTO chat VALUES (?, ?, ?, 5)", (idx, idx, subj))
+        con.commit()
+
+    redact = ["Dana", "Dana Smith", "Smith Ops", "Café", "foo!", "A.B"]
+    names = {n: "person" for n in redact}
+    names.update({n: "me" for n in me.names if n})
+    names.update({s: "group" for s in ["Secret Picnic", *subjects]})
+
+    samples = [
+        "Meet Dana Smith and Smith Ops at [Private Picnic] or 🎉 Café Club 🎉",
+        "Overlap check: X Ab Cd and Ab Cd and Q and foo!bar and A.B",
+        "Unicode case: café and MÜNCHEN OPS and jo dev",
+        "Context line with Secret Picnic and Dana",
+    ]
+    compiled = wa._compile_name_masks(names)
+    for sample in samples:
+        assert wa._mask(sample, compiled) == _legacy_mask(sample, names)
+
+    # Full extraction equivalence across context lines, merged bursts, and incremental reads.
+    add(db, 1, samples[0], own=0, chat=2, seconds=0, sender=31)
+    add(db, 2, samples[1], own=1, chat=2, seconds=10)
+    add(db, 3, samples[2], own=1, chat=2, seconds=20)
+    src, loc = source(db, me, redact_names=redact)
+    units, cursor = run(src, loc, None, me)
+    assert len(units) == 1
+    assert units[0].text == _legacy_mask(f"{samples[1]}\n{samples[2]}", names)
+    assert units[0].context[0].text == _legacy_mask(samples[0], names)[:CONTEXT_CHARS]
+    # Group subjects must stay local to the extraction: removing a subject takes effect on the next read.
+    sql(db, "UPDATE chat SET subject='Renamed Group' WHERE _id=100")
+    add(db, 4, "Still mentions [Private Picnic] and Renamed Group", own=1, chat=2, seconds=300)
+    changed, _ = run(src, loc, cursor, me)
+    by_ref = {u.source_ref: u for u in changed}
+    assert "K4" in by_ref
+    assert "[Private Picnic]" in by_ref["K4"].text
+    assert "Renamed Group" not in by_ref["K4"].text
+    assert "[group]" in by_ref["K4"].text
+    assert "[Private Picnic]" in by_ref["K2..K3"].context[0].text
+    assert not hasattr(src, "_name_masks")
+
+
+def test_large_group_list_compiles_masks_once_per_extraction(db, me, monkeypatch):
+    with closing(sqlite3.connect(db)) as con:
+        for i in range(620):
+            jid_id = 1000 + i
+            subj = f"[Group {i:04d}]" if i % 5 == 0 else f"Group {i:04d}"
+            con.execute("INSERT INTO jid VALUES (?, ?, 'g.us')", (jid_id, f"15551{i:06d}-1234@g.us"))
+            con.execute("INSERT INTO chat VALUES (?, ?, ?, 5)", (jid_id, jid_id, subj))
+        con.commit()
+
+    for i in range(50):
+        add(db, i + 1, f"Message {i} mentioning Group 0001 and [Group 0005]",
+            chat=2, own=i % 2, seconds=i * 100, sender=40)
+
+    src, loc = source(db, me)
+    prep_calls = 0
+    orig_prep = wa._compile_name_masks
+
+    def counted_prep(names):
+        nonlocal prep_calls
+        prep_calls += 1
+        return orig_prep(names)
+
+    compile_calls = 0
+    orig_compile = re.compile
+
+    def counted_compile(pattern, flags=0):
+        nonlocal compile_calls
+        compile_calls += 1
+        return orig_compile(pattern, flags)
+
+    monkeypatch.setattr(wa, "_compile_name_masks", counted_prep)
+    monkeypatch.setattr(wa.re, "compile", counted_compile)
+    re.purge()
+
+    units_50, _ = run(src, loc, None, me)
+    assert len(units_50) == 25
+    assert all("Group 0001" not in u.text and "[Group 0005]" not in u.text for u in units_50)
+    assert prep_calls == 1
+    compiles_50 = compile_calls
+
+    # Adding 50 more messages must not increase regex compilations per extraction.
+    for i in range(50, 100):
+        add(db, i + 1, f"Message {i} mentioning Group 0002 and [Group 0010]",
+            chat=2, own=i % 2, seconds=i * 100, sender=40)
+
+    prep_calls = 0
+    compile_calls = 0
+    re.purge()
+    units_100, _ = run(src, loc, None, me)
+    assert len(units_100) == 50
+    assert prep_calls == 1
+    assert compile_calls == compiles_50
+    # 621 group subjects (620 + Secret Picnic) + 124 bracketed special rules + me.names (1) = 746 rules.
+    assert compile_calls < 1000
