@@ -26,7 +26,6 @@ from ..core import (
     Me,
     Unit,
     hash_ref,
-    mask_names,
     mask_pii,
     merge_bursts,
 )
@@ -38,17 +37,30 @@ _MENTION = re.compile(r"@\d{6,}")
 _CURSOR_VERSION = 1
 
 
-def _mask(text: str, names: dict[str, str]) -> str:
+def _compile_name_masks(names: dict[str, str]) -> tuple[tuple[re.Pattern[str], str], ...]:
+    """Compile ordered name-masking rules once per extraction, local to the extraction."""
+    ordered = sorted(names, key=len, reverse=True)
+    special: list[tuple[re.Pattern[str], str]] = []
+    word: list[tuple[re.Pattern[str], str]] = []
+    for name in ordered:
+        repl = f"[{names[name]}]"
+        # The core name helper skips one-character names and uses word boundaries.
+        # Group subjects can instead be one character, bracketed, or emoji-delimited.
+        if name.strip() and (len(name) < 2 or not name[0].isalnum() or not name[-1].isalnum()):
+            special.append((re.compile(rf"(?i)(?<!\w){re.escape(name)}(?!\w)"), repl))
+        if len(name) >= 2:
+            word.append((re.compile(rf"(?i)\b{re.escape(name)}\b"), repl))
+    return tuple(special + word)
+
+
+def _mask(text: str, name_masks: tuple[tuple[re.Pattern[str], str], ...]) -> str:
     # Apply native-id protections before the generic email/credential masks.
     text = _JID.sub("[phone]", text)
     text = _MENTION.sub("@[user]", text)
     text = mask_pii(text)
-    # The core name helper skips one-character names and uses word boundaries.
-    # Group subjects can instead be one character, bracketed, or emoji-delimited.
-    for name in sorted(names, key=len, reverse=True):
-        if name.strip() and (len(name) < 2 or not name[0].isalnum() or not name[-1].isalnum()):
-            text = re.sub(rf"(?i)(?<!\w){re.escape(name)}(?!\w)", f"[{names[name]}]", text)
-    return mask_names(text, names)
+    for pattern, repl in name_masks:
+        text = pattern.sub(repl, text)
+    return text
 
 
 def _columns(con: sqlite3.Connection, table: str) -> set[str]:
@@ -161,12 +173,19 @@ class WhatsAppDB:
             FROM message m JOIN chat c ON c._id=m.chat_row_id JOIN jid j ON j._id=c.jid_row_id
             ORDER BY m.chat_row_id, m.timestamp, m._id
         """)
+        name_masks = _compile_name_masks(names)
         units = []
         for chat_id, chat_rows in groupby(rows, key=lambda r: r[1]):
-            units.extend(self._chat(chat_rows, names, volume[chat_id], participants))
+            units.extend(self._chat(chat_rows, name_masks, volume[chat_id], participants))
         return units
 
-    def _chat(self, rows, names: dict[str, str], volume: int, participants: dict) -> list[Unit]:
+    def _chat(
+        self,
+        rows,
+        name_masks: tuple[tuple[re.Pattern[str], str], ...],
+        volume: int,
+        participants: dict,
+    ) -> list[Unit]:
         context: deque[ContextLine] = deque(maxlen=CONTEXT_LINES)
         contexts: dict[str, tuple[ContextLine, ...]] = {}
         events = []
@@ -178,7 +197,7 @@ class WhatsAppDB:
         member_count = None
 
         def remember(who: str, text: str) -> None:
-            context.append(ContextLine(who, _mask(" ".join(text.split()), names)[:CONTEXT_CHARS]))
+            context.append(ContextLine(who, _mask(" ".join(text.split()), name_masks)[:CONTEXT_CHARS]))
 
         for row_id, _, from_me, key, timestamp, mtype, text, sender, jid, server, members, jid_row, fwd, system, revoked in rows:
             if thread is None:
@@ -225,7 +244,7 @@ class WhatsAppDB:
             source=self.name,
             source_ref=refs[0] if len(refs) == 1 else f"{refs[0]}..{refs[-1]}",
             ts=ts,
-            text=_mask(text, names),
+            text=_mask(text, name_masks),
             kind="message",
             register=audience,
             audience=audience,
