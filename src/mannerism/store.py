@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import time
 import uuid
@@ -331,6 +332,15 @@ def set_meta_json(con: sqlite3.Connection, key: str, value) -> None:
     set_meta(con, key, None if value is None else json.dumps(value, ensure_ascii=False, sort_keys=True))
 
 
+def card_unit_ids(con: sqlite3.Connection, register: str) -> list[str] | None:
+    ids = get_meta_json(con, f"card_unit_ids:{register}")
+    # Bank entries are stored units or manual edit finals. Unknown metadata cannot justify retaining a card.
+    if isinstance(ids, list) and ids and all(isinstance(uid, str) and re.fullmatch(r"[0-9a-f]{20}|edit:[0-9]+", uid)
+                                             for uid in ids):
+        return ids
+    return None
+
+
 def bump_bank_version(con: sqlite3.Connection, registers) -> None:
     """Bump the per-register bank version (packets store it as their snapshot to detect staleness)."""
     for r in registers:
@@ -372,9 +382,35 @@ class WriteResult:
     kept_draft_ids: list[int] = field(default_factory=list)  # drafts kept for a re-pair (the caller drops unpaired ones)
 
 
+def _extend_card_samples(con: sqlite3.Connection, source: str, merged_refs: dict[str, str],
+                         written: set[str], deletes: set[str]) -> dict[str, str]:
+    """Move card references to a longer burst only after its replacement was accepted.
+
+    Any missing, edited, held or excluded replacement leaves the old ref a real delete.
+    The caller purges the old unit and commits the updated samples and cursor together.
+    """
+    replacements = {}
+    for old, new in merged_refs.items():
+        old_id, new_id = core.unit_id_for(source, old), core.unit_id_for(source, new)
+        if new_id not in written or new in deletes or old in deletes:
+            continue
+        pair = con.execute(
+            "SELECT a.text, b.text FROM units a JOIN units b ON a.thread_id=b.thread_id "
+            "WHERE a.unit_id=? AND b.unit_id=? AND b.held=0 AND a.register=b.register AND a.parts<b.parts",
+            (old_id, new_id)).fetchone()
+        if pair and pair[1].startswith(pair[0] + "\n"):
+            replacements[old_id] = new_id
+    for reg in core.REGISTERS:
+        sample = card_unit_ids(con, reg)
+        if sample and any(uid in replacements for uid in sample):
+            set_meta_json(con, f"card_unit_ids:{reg}", [replacements.get(uid, uid) for uid in sample])
+    return replacements
+
+
 def write_units(con: sqlite3.Connection, source: str, loc_key: str, units: Iterable[core.Unit],
                 new_cursor: dict | None, *, prune: dict[str, list[str]] | None = None,
-                delete_refs: Iterable[str] | None = None) -> WriteResult:
+                delete_refs: Iterable[str] | None = None, merged_refs: dict[str, str] | None = None,
+                replace_refs: Iterable[str] | None = None) -> WriteResult:
     """Upsert `units` and store `new_cursor` for (source, loc_key) in ONE transaction.
 
     A crash or error before COMMIT leaves both the units and the cursor untouched, so the next sync
@@ -392,12 +428,19 @@ def write_units(con: sqlite3.Connection, source: str, loc_key: str, units: Itera
     go, so nothing derived from the old text survives; the agent draft it was paired with is kept (and the unit is
     listed in `edited_ids`, so the caller can pair the new text with it). A unit that only changes register keeps its
     labels. In both cases the register it left is in `deleted_registers`, so the caller rebuilds that bank too.
-    Stale units removed by `prune` are purged the same way."""
+    Stale units removed by `prune` are purged the same way.
+
+    `merged_refs` maps an old reference to its longer burst. `replace_refs` names
+    bursts that lost a message but retained both endpoints and thus the same reference."""
     started = now_iso()
     run_id = f"{source}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:6]}"
     res = WriteResult(run_id)
     public_revoked = False
     with tx(con):
+        if replace_refs:
+            gone = delete_unit_rows(con, [core.unit_id_for(source, ref) for ref in replace_refs])
+            res.deleted_ids += gone["ids"]
+            res.deleted_registers |= gone["registers"]
         for u in units:
             try:
                 u.validate()
@@ -458,9 +501,15 @@ def write_units(con: sqlite3.Connection, source: str, loc_key: str, units: Itera
                     res.pruned += len(stale)
                     res.purged_ids += gone["ids"]
                     res.deleted_registers |= gone["registers"]
-        if delete_refs:
-            gone = delete_unit_rows(con, [core.unit_id_for(source, ref) for ref in delete_refs])
-            res.deleted_ids = gone["ids"]
+        if delete_refs or merged_refs:
+            deletes = list(delete_refs or [])
+            merged = {}
+            if merged_refs:
+                merged = _extend_card_samples(con, source, merged_refs, set(res.new_ids + res.updated_ids), set(deletes))
+                deletes.extend(merged_refs)
+            gone = delete_unit_rows(con, [core.unit_id_for(source, ref) for ref in deletes])
+            for uid in gone["ids"]:
+                (res.purged_ids if uid in merged else res.deleted_ids).append(uid)
             res.deleted_registers |= gone["registers"]
         if new_cursor is not None:
             con.execute(

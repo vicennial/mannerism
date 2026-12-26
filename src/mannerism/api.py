@@ -447,18 +447,13 @@ def forget(source: str | None = None, drafts: bool = False, all: bool = False) -
                     pass
             elif source:
                 counts = store.forget_rows(con, source)
-                _wipe_dir(core.home() / "eval")  # test pages quote stored text
-                for r in REGISTERS:
-                    if source in (store.get_meta_json(con, f"card_sources:{r}", []) or []):
-                        cards.drop_agent_card(r)
-                        store.set_meta(con, f"card_needed:{r}", "1")
-                        store.set_meta(con, f"card_sources:{r}", None)
-                        stale_cards.append(r)
+                stale_cards = sync_mod._invalidate_after_delete(con, {source})
                 entry = cfg.sources.setdefault(source, {"enabled": False, "paths": []})
                 entry["enabled"] = False
                 config_mod.save_config(cfg)
             else:
                 counts = store.forget_rows(con, None, drafts_only=True)
+                stale_cards = sync_mod._invalidate_after_delete(con, {"edit"})
             if not all:
                 refresh_mod.refresh(con, None, cfg.me)
                 refresh_mod.maybe_build_leak(con, force=True)

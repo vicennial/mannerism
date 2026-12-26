@@ -151,7 +151,7 @@ class Hermes:
                 con.row_factory = sqlite3.Row
                 con.execute("PRAGMA query_only=ON")
                 con.execute("BEGIN")
-                units, aliases = self._extract(con, user, cursor, loc.path)
+                units, aliases, bursts = self._extract(con, user, cursor, loc.path)
             finally:
                 con.close()
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -161,14 +161,41 @@ class Hermes:
         fingerprints = {u.source_ref: hashlib.sha256(json.dumps(
             [u.text, u.ts.isoformat(), u.thread_id, u.meta, [(c.who, c.text) for c in u.context]],
             sort_keys=True).encode()).hexdigest() for u in units}
-        out = [u for u in units if old.get(u.source_ref) != fingerprints[u.source_ref]]
-        new = {"sig": sig, "units": fingerprints, "aliases": aliases}
-        deleted = sorted(set(old) - set(fingerprints))
+        prior_bursts = cursor.get("bursts") or {}
+        # A message can disappear between unchanged endpoints. Retire the old
+        # unit before upserting the shortened burst under that same range ref.
+        replaced = set()
+        for ref in bursts.keys() & old.keys():
+            # A legacy cursor has only the endpoints. Its first changed range
+            # could have lost a middle message, even if the ref stayed the same.
+            if ref not in prior_bursts:
+                if old[ref] != fingerprints[ref]:
+                    replaced.add(ref)
+            elif not set(prior_bursts[ref]).issubset(bursts[ref]):
+                replaced.add(ref)
+        out = [u for u in units if u.source_ref in replaced or old.get(u.source_ref) != fingerprints[u.source_ref]]
+        new = {"sig": sig, "units": fingerprints, "aliases": aliases, "bursts": bursts}
+        if replaced:
+            new["_replace_refs"] = sorted(replaced)
+        missing = set(old) - set(fingerprints)
+        # Only a strict extension of the same sequence is a merge. Range endpoints
+        # alone cannot prove that no message disappeared from the middle.
+        starts = {refs[0]: ref for ref, refs in bursts.items()}
+        merged = {}
+        for ref in missing:
+            previous = prior_bursts.get(ref, [ref])
+            replacement = starts.get(ref.split("..")[0])
+            if replacement and previous and len(previous) < len(bursts[replacement]) and (
+                    bursts[replacement][:len(previous)] == previous):
+                merged[ref] = replacement
+        if merged:
+            new["_merged_refs"] = merged
+        deleted = sorted(missing - merged.keys())
         if deleted:
             new["_delete_refs"] = deleted
         return out, new
 
-    def _extract(self, con, user: str, cursor: dict, path: Path) -> tuple[list[Unit], dict]:
+    def _extract(self, con, user: str, cursor: dict, path: Path) -> tuple[list[Unit], dict, dict]:
         sc, mc = _columns(con, "sessions"), _columns(con, "messages")
         if not {"id", "source", "user_id", "parent_session_id", "model_config"} <= sc or not {
             "id", "session_id", "role", "content", "timestamp", "platform_message_id", "display_kind"
@@ -223,7 +250,7 @@ class Hermes:
             own[key] = (root, True, ts, ref, text, (voice, replied))
         for root, *event in own.values():
             threads.setdefault(root, []).append(tuple(event))
-        units = []
+        units, bursts = [], {}
         for root, events in threads.items():
             flat, info, last_agent = [], {}, None
             for is_own, ts, ref, text, extra in sorted(events, key=lambda e: (e[1], int(e[2]))):
@@ -246,4 +273,6 @@ class Hermes:
                                  "voice_transcribed": voice or any(info[r][0][0] for r in refs)})
                 if u:
                     units.append(u)
-        return units, aliases
+                    if len(refs) > 1:
+                        bursts[u.source_ref] = refs
+        return units, aliases, bursts

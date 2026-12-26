@@ -18,9 +18,11 @@ time: a non-blocking flock on `sync.lock`; a second caller returns {"status": "b
 Scheduled sources (network adapters and plugins, see `schedule.py`) run in a full sync only when due; `force`
 ignores the due time (not the `allow_network` consent and not the budget). A network adapter (class attribute
 `network = True`) also needs `allow_network = true` in its `[sources.<name>]` table. Besides units, an adapter's
-cursor may carry three engine-only keys, removed before it is stored: `_stale_prune` ({thread_id: [unit_id]}),
+cursor may carry engine-only keys, removed before it is stored: `_stale_prune` ({thread_id: [unit_id]}),
 `_delete_refs` (source_refs whose units and derived rows are deleted) and `_error` (a `file:line:reason` string
-to report after the units and cursor were committed). A network adapter that does not raise reports a failed read by
+to report after the units and cursor were committed). Built-in Hermes also reports extended bursts in
+`_merged_refs` and bursts that lost messages under the same reference in `_replace_refs`.
+A network adapter that does not raise reports a failed read by
 returning its cursor with `status = {"error": str, "at": iso, "retry_after"?: iso}`: the run counts as failed
 (backoff, never earlier than `retry_after`) and the cursor is stored as returned.
 
@@ -221,12 +223,17 @@ def _read_location(con, adapter, name, loc, cfg, rep, new_ids, touched, gone, un
         cursor = dict(cursor or {})
         prune = cursor.pop("_stale_prune", None)
         delete_refs = cursor.pop("_delete_refs", None)
+        merges = replaced = None
+        if name == "hermes" and not untrusted:
+            merges = cursor.pop("_merged_refs", None)
+            replaced = cursor.pop("_replace_refs", None)
         problem = cursor.pop("_error", None)
         taken = screen.apply(units)
         units = taken.units
         if taken.excluded_refs:  # an excluded text must not stay stored from an earlier version of it
             delete_refs = [*(delete_refs or []), *taken.excluded_refs]
-        res = store.write_units(con, name, loc.key, units, cursor, prune=prune, delete_refs=delete_refs)
+        res = store.write_units(con, name, loc.key, units, cursor, prune=prune, delete_refs=delete_refs,
+                                merged_refs=merges, replace_refs=replaced)
     except Exception as e:  # noqa: BLE001 - one bad location must not stop the sync
         msg = f"{loc.key}: {type(e).__name__}: {e}"[:300]
         rep["errors"].append(msg)
@@ -251,6 +258,9 @@ def _read_location(con, adapter, name, loc, cfg, rep, new_ids, touched, gone, un
         gone["n"] += len(res.deleted_ids)
         gone["sources"].add(name)
         gone["deleted_registers"] |= res.deleted_registers
+        gone["deleted_ids"].update(res.deleted_ids)
+        if taken.excluded_refs:  # explicit exclusions must still clear cards even outside the sample
+            gone["excluded_sources"].add(name)
     if res.purged_ids:  # edited text / pruned chunks: unit-level data is purged, agent cards only go stale
         gone["stale"].add(name)
     gone["registers"] |= res.deleted_registers  # the registers units left: their bank is rebuilt
@@ -279,19 +289,49 @@ def _sanitize_plugin_unit(u) -> None:
         u.meta = {k: v for k, v in u.meta.items() if k != "public"}
 
 
-def _invalidate_after_delete(con, sources: set[str], registers: set[str] | None = None) -> list[str]:
-    """Deleted units can be quoted in agent cards, test pages and the leak index: drop what was built on them
-    (the same reach as `forget --source`). When `registers` is given, only registers that actually lost units
-    have their agent cards dropped; unaffected registers keep theirs. Returns the registers dropped."""
+def _lost_example(con, sample: list[str], deleted_ids: set[str] | None) -> bool:
+    if deleted_ids and not deleted_ids.isdisjoint(sample):
+        return True
+    # An edit sampled before capture linked it to a unit retains its edit:<id>
+    # identity. Deleting the unit removes that edit too, even across registers.
+    edits = {uid[5:] for uid in sample if uid.startswith("edit:")}
+    if not edits:
+        return False
+    count = con.execute(f"SELECT count(*) FROM edits WHERE edit_id IN ({','.join('?' * len(edits))})",
+                        list(edits)).fetchone()[0]
+    return count != len(edits)
+
+
+def _invalidate_after_delete(con, sources: set[str], registers: set[str] | None = None,
+                             deleted_ids: set[str] | None = None, excluded_sources: set[str] | None = None) -> list[str]:
+    """Drop cards that sampled a deleted unit, even if its register changed since submission.
+
+    Explicit removals and cards without a known sample use the conservative source and register check.
+    Test pages can quote any stored text and are always removed.
+    """
     stale = []
     for r in core.REGISTERS:
-        if registers is not None and r not in registers:
-            continue
-        if sources & set(store.get_meta_json(con, f"card_sources:{r}", []) or []):
-            cards.drop_agent_card(r)
-            store.set_meta(con, f"card_needed:{r}", "1")
-            store.set_meta(con, f"card_sources:{r}", None)
-            stale.append(r)
+        digest = store.get_meta(con, f"card_digest:{r}")
+        # Card files and SQLite cannot commit atomically. A changed card can
+        # have both an obsolete sample and obsolete source information.
+        changed = digest and cards.agent_card_digest(r) != digest and cards.card_source(r) == "agent"
+        sample = store.card_unit_ids(con, r) if digest else None
+        if not changed and not (sample and _lost_example(con, sample, deleted_ids)):
+            affected = excluded_sources if sample and deleted_ids else sources
+            if not affected or (registers is not None and r not in registers):
+                continue
+            origins = store.get_meta_json(con, f"card_sources:{r}", [])
+            if origins:
+                if affected.isdisjoint(origins):
+                    continue
+            elif registers is None or cards.card_source(r) != "agent":
+                continue
+        cards.drop_agent_card(r)
+        store.set_meta(con, f"card_needed:{r}", "1")
+        store.set_meta(con, f"card_sources:{r}", None)
+        store.set_meta(con, f"card_unit_ids:{r}", None)
+        store.set_meta(con, f"card_digest:{r}", None)
+        stale.append(r)
     shutil.rmtree(core.home() / "eval", ignore_errors=True)  # test pages quote stored text
     return stale
 
@@ -373,12 +413,14 @@ def _sync_locked(quick: bool, sources: list[str] | None, budget_s: float | None,
     new_ids: list[str] = []
     touched: list[str] = []
     gone: dict = {"n": 0, "registers": set(), "deleted_registers": set(), "sources": set(), "stale": set(),
-                  "edited": [], "kept_drafts": []}
+                  "edited": [], "kept_drafts": [], "deleted_ids": set(), "excluded_sources": set()}
     background: list[str] = []  # scheduled sources a quick sync found due: a full sync is started for them
     out_of_budget = False
     try:
         retro = exclude.apply_config_rules(con, cfg)  # [[exclude]] tables changed: delete what they match, once
         if retro:
+            gone["deleted_ids"].update(retro["ids"])
+            gone["excluded_sources"].update(retro["sources"])
             gone["n"] += len(retro["ids"])
             gone["registers"] |= retro["registers"]
             gone["deleted_registers"] |= retro["registers"]
@@ -465,9 +507,11 @@ def _sync_locked(quick: bool, sources: list[str] | None, budget_s: float | None,
             out["exclude_regex_timeouts"] = exclude.STATS["regex_timeouts"]
         defer = only is not None and not refresh_now  # a file sync stores and screens; the next normal sync processes
         try:
+            # Even a deferred sync must immediately remove cards that quote deleted texts.
+            stale_cards = _invalidate_after_delete(
+                con, gone["sources"], gone["deleted_registers"], gone["deleted_ids"], gone["excluded_sources"]
+            ) if gone["sources"] else []
             if defer:
-                stale_cards = (_invalidate_after_delete(con, gone["sources"], gone["deleted_registers"])
-                               if gone["sources"] else [])  # privacy: now
                 _mark_cards_stale(con, gone["stale"])
                 regs = (_effective_registers(con, touched) | (gone["registers"] & set(core.REGISTERS))
                         | set(stale_cards))
@@ -486,8 +530,6 @@ def _sync_locked(quick: bool, sources: list[str] | None, budget_s: float | None,
                     gone["stale"] |= set(pend["stale"])
                     touched = [*pend["new"], *touched]
                 if touched or gone["n"] or gone["registers"] or gone["sources"] or gone["stale"]:
-                    stale_cards = (_invalidate_after_delete(con, gone["sources"], gone["deleted_registers"])
-                                   if gone["sources"] else [])
                     _mark_cards_stale(con, gone["stale"])
                     stylometrics.compute_missing(con)
                     cap = capture.capture_new_units(con, [*new_ids, *gone["edited"]], gone["edited"])
