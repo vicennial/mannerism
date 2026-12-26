@@ -307,7 +307,15 @@ cursor; `forget` deletes units by source and resets cursors.
 - **Agent card** (upgrade): `voice_work_next("card")` gives a packet = stats + 80–120 diverse masked examples + the
   card spec (≤250 words, concrete, quotes short real patterns, no names). The agent writes it; `submit` validates
   length, runs a leak check (no names/handles/emails from the corpus) and stores it. The stats card stays as a
-  fallback.
+  fallback. The packet stores the IDs of just the examples that fit, privately alongside the payload. Submission
+  records the sample under `card_unit_ids:<register>` and a digest of the saved card. Routine sync drops an
+  agent card when a sampled unit or edit disappears, even after a register change. A mismatched digest means
+  the file and sample disagree, so deletion cannot rely on the saved sample or its sources. Cards without a
+  known sample, explicit forget requests and exclusions keep the broader invalidation.
+  Extending a Hermes burst moves references to the longer unit only when it keeps the same message sequence
+  as a prefix and the new text was accepted. Removing a message still invalidates a sampled burst, even when
+  both endpoints stay the same. The first changed range from a legacy cursor with no message list is treated
+  as a deletion because a missing middle message cannot be ruled out.
 
 ### Lint
 

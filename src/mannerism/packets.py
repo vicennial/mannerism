@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 
 from . import blind, cards, drift, registers, rules, store, validate
@@ -66,11 +67,14 @@ LABEL_SCHEMA = {
 def _store(con: sqlite3.Connection, spec: dict) -> dict:
     now = datetime.now(UTC)
     pid = "pk_" + os.urandom(6).hex()
+    body = {"instructions": spec["instructions"], "payload": spec["payload"]}
+    if spec["kind"] == "card":
+        body["unit_ids"] = spec.get("unit_ids")  # stored with this exact packet, never returned by envelope()
     con.execute(
         "INSERT INTO packets(packet_id, kind, register, created_at, payload_json, schema_json, expires_at, snapshot) "
         "VALUES (?,?,?,?,?,?,?,?)",
         (pid, spec["kind"], spec.get("register"), store.ts_iso(now),
-         json.dumps({"instructions": spec["instructions"], "payload": spec["payload"]}, ensure_ascii=False),
+         json.dumps(body, ensure_ascii=False),
          json.dumps(spec["schema"]), store.ts_iso(now + EXPIRY), store.bank_version(con, spec.get("register"))))
     con.execute("DELETE FROM packets WHERE done_at IS NULL AND expires_at < ?", (store.ts_iso(now - timedelta(days=1)),))
     con.execute("DELETE FROM packets WHERE done_at IS NOT NULL AND done_at < ?", (store.ts_iso(now - timedelta(days=7)),))
@@ -272,18 +276,24 @@ def submit(kind: str, packet_id: str, result, *, con: sqlite3.Connection | None 
 
 def _dispatch(con: sqlite3.Connection, row: sqlite3.Row, result: dict, me: Me | None) -> dict:
     kind, pid = row["kind"], row["packet_id"]
-    body = json.loads(row["payload_json"])["payload"]
+    packet = json.loads(row["payload_json"])
+    body = packet["payload"]
     if kind == "label":
         return _submit_labels(con, body, result, me)
     if kind == "card":
         if result["register"] != row["register"]:
             raise PacketError(f"this packet is for register {row['register']!r}")
-        cards.save_agent_card(row["register"], result["card"], me)
-        srcs = [r[0] for r in con.execute("SELECT DISTINCT source FROM bank WHERE register=?", (row["register"],))]
-        store.set_meta_json(con, f"card_sources:{row['register']}", srcs)
-        store.set_meta(con, f"card_needed:{row['register']}", None)
-        drift.acknowledge(con, row["register"])
-        return {"register": row["register"], "saved": True, "card_source": "agent"}
+        # Serialize card writers and commit the sample, file digest and sources together.
+        register = row["register"]
+        with nullcontext() if con.in_transaction else store.tx(con):
+            cards.save_agent_card(register, result["card"], me)
+            srcs = [r[0] for r in con.execute("SELECT DISTINCT source FROM bank WHERE register=?", (register,))]
+            store.set_meta_json(con, f"card_sources:{register}", srcs)
+            store.set_meta_json(con, f"card_unit_ids:{register}", packet.get("unit_ids"))
+            store.set_meta(con, f"card_digest:{register}", cards.agent_card_digest(register))
+            store.set_meta(con, f"card_needed:{register}", None)
+            drift.acknowledge(con, register)
+        return {"register": register, "saved": True, "card_source": "agent"}
     if kind == "distill":
         out = rules.submit_rules(con, pid, result, me)
         refresh(con, [row["register"]], me, leak=False)  # edited finals changed the bank

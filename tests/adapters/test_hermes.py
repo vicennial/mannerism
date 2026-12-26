@@ -142,14 +142,16 @@ def test_incremental_updates_new_burst_boundary_and_store_dedup(tmp_path):
     def ingest(cursor):
         units, cursor = run(src, loc, cursor, me)
         deleted = cursor.pop("_delete_refs", None)
-        result = store.write_units(target, "hermes", loc.key, units, cursor, delete_refs=deleted)
+        merges = {"merged_refs": cursor.pop("_merged_refs")} if "_merged_refs" in cursor else {}
+        result = store.write_units(target, "hermes", loc.key, units, cursor, delete_refs=deleted, **merges)
         return units, cursor, result
 
     _, cur, result = ingest(None)
     assert len(result.new_ids) == 1
     message(con, 2, "and preserve the useful details", offset=30, pmid="78")
     units, cur, result = ingest(cur)
-    assert [u.source_ref for u in units] == ["1..2"] and len(result.deleted_ids) == 1
+    assert [u.source_ref for u in units] == ["1..2"] and not result.deleted_ids
+    assert result.purged_ids == [unit_id_for("hermes", "1")]
     assert target.execute("SELECT source_ref FROM units").fetchone()[0] == "1..2"
     con.execute("UPDATE messages SET content='and preserve all the useful details' WHERE id=2")
     con.commit()
@@ -158,6 +160,53 @@ def test_incremental_updates_new_burst_boundary_and_store_dedup(tmp_path):
     assert ingest(cur)[0] == []
     assert target.execute("SELECT count(*) FROM units").fetchone()[0] == 1
     target.close()
+    con.close()
+
+
+@pytest.mark.parametrize("removed", [1, 2, 3])
+def test_burst_extension_keeps_the_card_until_a_real_deletion(tmp_path, removed):
+    from mannerism import cards, config, packets, sync
+
+    path = tmp_path / "state.db"
+    con = database(path)
+    cfg = config.load_config()
+    cfg.sources["hermes"] = {"enabled": True, "paths": [str(path)], "user_id": OWNER}
+    config.save_config(cfg)
+    message(con, 1, "keep the first sentence short", pmid="77")
+    assert sync.sync(sources=["hermes"])["new_units"] == 1
+    target = store.connect()
+    packet = packets._store(target, cards.card_packet(target, "agent"))
+    packets.submit("card", packet["packet_id"], {"register": "agent", "card": "Writes short plain messages. " * 8},
+                   con=target)
+    for n in (2, 3):
+        message(con, n, f"and keep detail number {n}", offset=30 * n, pmid=str(76 + n))
+        out = sync.sync(sources=["hermes"])
+        assert out["status"] == "ok" and out["deleted_units"] == 0
+        assert target.execute("SELECT count(*) FROM units").fetchone()[0] == 1
+        assert store.get_meta_json(target, "card_unit_ids:agent") == [unit_id_for("hermes", f"1..{n}")]
+        assert cards.card_source("agent") == "agent"
+    con.execute("DELETE FROM messages WHERE id=?", (removed,))
+    con.commit()
+    assert sync.sync(sources=["hermes"])["deleted_units"] == 1
+    assert cards.card_source("agent") != "agent"
+    assert target.execute("SELECT parts FROM units").fetchone()[0] == 2
+    target.close()
+    con.close()
+
+
+def test_burst_replaced_on_changed_legacy_range_with_same_endpoints(tmp_path):
+    path = tmp_path / "state.db"
+    con = database(path)
+    src, loc, me = source(path)
+    for n in (1, 2, 3):
+        message(con, n, f"please review item number {n}", pmid=str(n), offset=n * 15)
+    _, cursor = run(src, loc, None, me)
+    cursor.pop("bursts", None)
+    con.execute("DELETE FROM messages WHERE id=2")
+    con.commit()
+    units, cursor = run(src, loc, cursor, me)
+    assert [u.source_ref for u in units] == ["1..3"]
+    assert cursor.get("_replace_refs") == ["1..3"]
     con.close()
 
 
